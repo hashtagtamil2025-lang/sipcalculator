@@ -1,0 +1,434 @@
+# Recreate the Next.js (App Router) SIP & Investment Calculators website and package a fresh ZIP.
+import os, json, textwrap, zipfile, shutil, pathlib
+
+root = "/mnt/data/investcalc-site"
+if os.path.exists(root):
+    shutil.rmtree(root)
+os.makedirs(root, exist_ok=True)
+os.makedirs(os.path.join(root, "app"), exist_ok=True)
+os.makedirs(os.path.join(root, "components"), exist_ok=True)
+os.makedirs(os.path.join(root, "public"), exist_ok=True)
+
+# package.json
+package_json = {
+  "name": "investcalc-site",
+  "version": "1.0.0",
+  "private": True,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint"
+  },
+  "dependencies": {
+    "framer-motion": "11.0.8",
+    "next": "14.2.5",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "recharts": "2.12.7"
+  },
+  "devDependencies": {
+    "autoprefixer": "10.4.20",
+    "eslint": "8.57.0",
+    "eslint-config-next": "14.2.5",
+    "postcss": "8.4.41",
+    "tailwindcss": "3.4.10"
+  }
+}
+open(os.path.join(root, "package.json"), "w").write(json.dumps(package_json, indent=2))
+
+# next.config.mjs
+open(os.path.join(root, "next.config.mjs"), "w").write(textwrap.dedent("""\
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+  experimental: {
+    optimizePackageImports: ['recharts', 'framer-motion'],
+  },
+};
+export default nextConfig;
+"""))
+
+# tailwind/postcss
+open(os.path.join(root, "postcss.config.js"), "w").write(textwrap.dedent("""\
+module.exports = {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {},
+  },
+};
+"""))
+open(os.path.join(root, "tailwind.config.js"), "w").write(textwrap.dedent("""\
+/** @type {import('tailwindcss').Config} */
+module.exports = {
+  content: [
+    "./app/**/*.{js,ts,jsx,tsx,mdx}",
+    "./components/**/*.{js,ts,jsx,tsx,mdx}",
+  ],
+  theme: { extend: {} },
+  plugins: [],
+};
+"""))
+
+# globals.css
+open(os.path.join(root, "app", "globals.css"), "w").write(textwrap.dedent("""\
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { --bg: 247 247 250; }
+html, body { height: 100%; }
+body { background-color: rgb(var(--bg)); }
+a { color: inherit; text-decoration: none; }
+* { box-sizing: border-box; }
+"""))
+
+# layout.js
+open(os.path.join(root, "app", "layout.js"), "w").write(textwrap.dedent("""\
+export const metadata = {
+  title: "InvestCalc – SIP & Investment Calculators",
+  description: "SIP, Step-up SIP, Lump Sum and Future Value calculators with charts & CSV export.",
+  icons: [{ rel: "icon", url: "/favicon.ico" }],
+};
+
+export default function RootLayout({ children }) {
+  return (
+    <html lang="en">
+      <body className="min-h-screen">{children}</body>
+    </html>
+  );
+}
+"""))
+
+# page.js
+open(os.path.join(root, "app", "page.js"), "w").write(textwrap.dedent("""\
+import Calculators from "../components/Calculators";
+import "./globals.css";
+
+export default function Page() {
+  return (
+    <div>
+      <header className="sticky top-0 z-10 backdrop-blur bg-white/70 border-b">
+        <div className="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-2xl bg-indigo-600" />
+            <h1 className="text-xl font-bold">InvestCalc – SIP & Returns</h1>
+          </div>
+          <nav className="text-sm text-gray-600">
+            <a className="hover:underline" href="https://vercel.com/new">Deploy</a>
+          </nav>
+        </div>
+      </header>
+      <Calculators />
+      <footer className="border-t mt-8">
+        <div className="max-w-6xl mx-auto px-4 py-6 text-sm text-gray-500 flex flex-col md:flex-row gap-2 md:items-center md:justify-between">
+          <div>© {new Date().getFullYear()} InvestCalc · Built with Next.js & Tailwind</div>
+          <div className="flex gap-3">
+            <a className="hover:underline" href="#">Docs</a>
+            <a className="hover:underline" href="#">Privacy</a>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}
+"""))
+
+# calculators component (client)
+calculators = r'''\
+"use client";
+
+import React, { useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import {
+  LineChart, Line, XAxis, YAxis, Tooltip,
+  ResponsiveContainer, CartesianGrid, Legend
+} from "recharts";
+
+const currencyFormat = (value, currency) =>
+  new Intl.NumberFormat("en-IN", { style: "currency", currency, maximumFractionDigits: 2 }).format(value || 0);
+const percentFormat = (value) => `${(value * 100).toFixed(2).replace(/\.00$/, "")} %`;
+const toNumber = (v, fb=0) => { const n = typeof v === "string" ? Number(v.replace(/,/g,"")):Number(v); return Number.isFinite(n)?n:fb; };
+const addMonths = (date, m) => { const d = new Date(date); d.setMonth(d.getMonth()+m); return d; };
+const monthlyRateFrom = (r, n) => Math.pow(1 + r / n, n / 12) - 1;
+const fvLumpSum = (p, r, y, n) => p * Math.pow(1 + r / n, n * y);
+
+function generateSchedule({ startValue=0, months, monthlyRate, contributionForMonth=()=>0, due=false }){
+  const rows=[]; let value=startValue, totalContribution=0;
+  for(let m=1;m<=months;m++){ const c=contributionForMonth(m);
+    if(due){ value += c; value *= 1+monthlyRate; } else { value *= 1+monthlyRate; value += c; }
+    totalContribution += c; rows.push({ month:m, contribution:c, value });
+  }
+  return { rows, totalContribution, maturityValue:value };
+}
+function xirr(cashflows, {maxIterations=100, guess=0.12}={}){
+  if(!cashflows||cashflows.length<2) return null;
+  const t0=cashflows[0].date, days=(d)=>(d-t0)/(1000*60*60*24);
+  const f=(r)=>cashflows.reduce((a,{amount,date})=>a+amount/Math.pow(1+r, days(date)/365),0);
+  const df=(r)=>cashflows.reduce((a,{amount,date})=>a+(-amount*(days(date)/365))/Math.pow(1+r,1+days(date)/365),0);
+  let rate=guess;
+  for(let i=0;i<maxIterations;i++){ const y=f(rate), yp=df(rate); if(!Number.isFinite(y)||!Number.isFinite(yp)||Math.abs(yp)<1e-12) break; const next=rate-y/yp; if(Math.abs(next-rate)<1e-10) return next; rate=next; }
+  let lo=-0.9999, hi=10, flo=f(lo), fhi=f(hi); if(Number.isNaN(flo)||Number.isNaN(fhi)) return null;
+  if(flo*fhi>0){ for(let h=10;h<=1000;h*=2){ hi=h; fhi=f(hi); if(flo*fhi<=0) break; } if(flo*fhi>0) return null; }
+  for(let i=0;i<200;i++){ const mid=(lo+hi)/2, fm=f(mid); if(Math.abs(fm)<1e-10) return mid; if(flo*fm<=0){ hi=mid; fhi=fm; } else { lo=mid; flo=fm; } }
+  return (lo+hi)/2;
+}
+function downloadCSV(filename, rows){
+  const header=Object.keys(rows[0]||{month:0,contribution:0,value:0}).join(",");
+  const body=rows.map(r=>`${r.month},${r.contribution?.toFixed(2)??0},${r.value?.toFixed(2)??0}`).join("\\n");
+  const csv=header+"\\n"+body; const blob=new Blob([csv],{type:"text/csv"}); const url=URL.createObjectURL(blob);
+  const a=document.createElement("a"); a.href=url; a.download=filename; a.click(); URL.revokeObjectURL(url);
+}
+
+const Card = ({children, className=""}) => <div className={`rounded-2xl shadow-lg bg-white p-6 ${className}`}>{children}</div>;
+const Label = ({children}) => <label className="text-sm font-medium text-gray-700">{children}</label>;
+const Input = (p) => <input {...p} className={`w-full mt-1 rounded-xl border border-gray-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500 ${p.className||""}`} />;
+const Select = (p) => <select {...p} className={`w-full mt-1 rounded-xl border border-gray-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500 ${p.className||""}`} />;
+const Button = ({children,onClick,variant="primary",className=""}) =>
+  <button onClick={onClick} className={`rounded-2xl px-4 py-2 font-medium transition hover:shadow-md ${variant==="primary"?"bg-indigo-600 text-white hover:bg-indigo-700":variant==="ghost"?"bg-transparent hover:bg-gray-100":"bg-gray-200"} ${className}`}>{children}</button>;
+const SectionTitle = ({children,subtitle}) => (<div className="mb-4"><h3 className="text-lg font-semibold text-gray-900">{children}</h3>{subtitle&&<p className="text-sm text-gray-500 mt-1">{subtitle}</p>}</div>);
+
+function LumpSumCalculator({ currency, compOptions }){
+  const [principal, setPrincipal] = useState(100000);
+  const [rate, setRate] = useState(12);
+  const [years, setYears] = useState(10);
+  const [compPerYear, setCompPerYear] = useState(12);
+  const { schedule } = useMemo(()=>{
+    const P=toNumber(principal), r=toNumber(rate)/100, y=toNumber(years), n=toNumber(compPerYear);
+    const months=Math.max(1, Math.round(y*12)), i=monthlyRateFrom(r,n);
+    const { rows } = generateSchedule({ startValue:P, months, monthlyRate:i, contributionForMonth:()=>0, due:false });
+    return { schedule:rows };
+  },[principal,rate,years,compPerYear]);
+  const finalVal = schedule.at(-1)?.value ?? 0;
+  const gain = finalVal - toNumber(principal);
+  const cagr = Math.pow((finalVal||1)/Math.max(toNumber(principal),1), 1/Math.max(toNumber(years),1)) - 1;
+  return (
+    <Card>
+      <SectionTitle subtitle="Future value and CAGR for a one-time investment.">Lump Sum Calculator</SectionTitle>
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div><Label>Principal ({currency})</Label><Input type="number" min="0" value={principal} onChange={e=>setPrincipal(e.target.value)} /></div>
+        <div><Label>Expected Return (p.a. %)</Label><Input type="number" min="0" step="0.01" value={rate} onChange={e=>setRate(e.target.value)} /></div>
+        <div><Label>Time Horizon (years)</Label><Input type="number" min="0.1" step="0.1" value={years} onChange={e=>setYears(e.target.value)} /></div>
+        <div><Label>Compounding</Label><Select value={compPerYear} onChange={e=>setCompPerYear(Number(e.target.value))}>{compOptions.map(o=><option key={o.value} value={o.value}>{o.label}</option>)}</Select></div>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-6">
+        <Card className="bg-indigo-50"><div className="text-sm text-gray-500">Maturity Value</div><div className="text-2xl font-bold">{currencyFormat(finalVal, currency)}</div></Card>
+        <Card className="bg-green-50"><div className="text-sm text-gray-500">Total Gain</div><div className="text-2xl font-bold">{currencyFormat(gain, currency)}</div></Card>
+        <Card className="bg-yellow-50"><div className="text-sm text-gray-500">CAGR</div><div className="text-2xl font-bold">{percentFormat(cagr)}</div></Card>
+      </div>
+      <div className="h-64 mt-6">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={schedule} margin={{ top:10, right:20, left:0, bottom:0 }}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis dataKey="month" />
+            <YAxis tickFormatter={(v)=>v>=1000?`${(v/1000).toFixed(0)}k`:`${v}`} />
+            <Tooltip formatter={(v)=>currencyFormat(v, currency)} labelFormatter={(l)=>`Month ${l}`} />
+            <Legend />
+            <Line type="monotone" dataKey="value" name="Portfolio Value" dot={false} />
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="mt-4"><Button variant="ghost" onClick={()=>downloadCSV("lumpsum_schedule.csv", schedule)}>Export schedule (CSV)</Button></div>
+    </Card>
+  );
+}
+
+function SIPCalculator({ currency, compOptions }){
+  const [monthly, setMonthly] = useState(5000);
+  const [rate, setRate] = useState(12);
+  const [years, setYears] = useState(10);
+  const [compPerYear, setCompPerYear] = useState(12);
+  const [due, setDue] = useState(false);
+  const [startDate, setStartDate] = useState(()=>new Date().toISOString().slice(0,10));
+  const { schedule, totalContrib, maturity, irr } = useMemo(()=>{
+    const A=toNumber(monthly), r=toNumber(rate)/100, y=toNumber(years), n=toNumber(compPerYear);
+    const months=Math.max(1, Math.round(y*12)), i=monthlyRateFrom(r,n);
+    const { rows, totalContribution, maturityValue } = generateSchedule({ startValue:0, months, monthlyRate:i, contributionForMonth:()=>A, due });
+    const start=new Date(startDate), flows=[];
+    for(let k=0;k<months;k++){ const dt=addMonths(start,k); flows.push({ amount:-A, date:dt }); }
+    flows.push({ amount:maturityValue, date:addMonths(start, months) });
+    const irr = xirr(flows);
+    return { schedule:rows, totalContrib:totalContribution, maturity:maturityValue, irr };
+  },[monthly,rate,years,compPerYear,due,startDate]);
+  return (
+    <Card>
+      <SectionTitle subtitle="Monthly investments compounded to a future value; includes XIRR.">SIP Calculator</SectionTitle>
+      <div className="grid grid-cols-1 md:grid-cols-6 gap-4">
+        <div><Label>Monthly Investment ({currency})</Label><Input type="number" min="0" value={monthly} onChange={e=>setMonthly(e.target.value)} /></div>
+        <div><Label>Expected Return (p.a. %)</Label><Input type="number" min="0" step="0.01" value={rate} onChange={e=>setRate(e.target.value)} /></div>
+        <div><Label>Time Horizon (years)</Label><Input type="number" min="0.1" step="0.1" value={years} onChange={e=>setYears(e.target.value)} /></div>
+        <div><Label>Compounding</Label><Select value={compPerYear} onChange={e=>setCompPerYear(Number(e.target.value))}>{compOptions.map(o=><option key={o.value} value={o.value}>{o.label}</option>)}</Select></div>
+        <div><Label>Payment Timing</Label><Select value={due?"due":"ordinary"} onChange={e=>setDue(e.target.value==="due")}><option value="ordinary">End of month</option><option value="due">Beginning of month</option></Select></div>
+        <div><Label>Start Date</Label><Input type="date" value={startDate} onChange={e=>setStartDate(e.target.value)} /></div>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mt-6">
+        <Card className="bg-indigo-50"><div className="text-sm text-gray-500">Total Invested</div><div className="text-2xl font-bold">{currencyFormat(totalContrib, currency)}</div></Card>
+        <Card className="bg-green-50"><div className="text-sm text-gray-500">Maturity Value</div><div className="text-2xl font-bold">{currencyFormat(maturity, currency)}</div></Card>
+        <Card className="bg-emerald-50"><div className="text-sm text-gray-500">Total Gain</div><div className="text-2xl font-bold">{currencyFormat(maturity-totalContrib, currency)}</div></Card>
+        <Card className="bg-yellow-50"><div className="text-sm text-gray-500">XIRR (annualized)</div><div className="text-2xl font-bold">{irr!=null?percentFormat(irr):"—"}</div></Card>
+      </div>
+      <div className="h-64 mt-6">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={schedule} margin={{ top:10, right:20, left:0, bottom:0 }}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis dataKey="month" />
+            <YAxis tickFormatter={(v)=>v>=1000?`${(v/1000).toFixed(0)}k`:`${v}`} />
+            <Tooltip formatter={(v)=>currencyFormat(v, currency)} labelFormatter={(l)=>`Month ${l}`} />
+            <Legend />
+            <Line type="monotone" dataKey="value" name="Portfolio Value" dot={false} />
+            <Line type="monotone" dataKey="contribution" name="Contribution" dot={false} />
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="mt-4"><Button variant="ghost" onClick={()=>downloadCSV("sip_schedule.csv", schedule)}>Export schedule (CSV)</Button></div>
+    </Card>
+  );
+}
+
+function StepUpSIPCalculator({ currency, compOptions }){
+  const [monthly, setMonthly] = useState(5000);
+  const [stepUpPct, setStepUpPct] = useState(10);
+  const [stepUpMonths, setStepUpMonths] = useState(12);
+  const [rate, setRate] = useState(12);
+  const [years, setYears] = useState(10);
+  const [compPerYear, setCompPerYear] = useState(12);
+  const [due, setDue] = useState(false);
+  const [startDate, setStartDate] = useState(()=>new Date().toISOString().slice(0,10));
+  const { schedule, totalContrib, maturity, irr } = useMemo(()=>{
+    const A0=toNumber(monthly), g=toNumber(stepUpPct)/100, freq=Math.max(1, Math.round(toNumber(stepUpMonths)));
+    const r=toNumber(rate)/100, y=toNumber(years), n=toNumber(compPerYear);
+    const months=Math.max(1, Math.round(y*12)), i=monthlyRateFrom(r,n);
+    const { rows, totalContribution, maturityValue } = generateSchedule({
+      startValue:0, months, monthlyRate:i, due, contributionForMonth:(monthIndex)=>{
+        const stepIdx=Math.floor((monthIndex-1)/freq); return A0*Math.pow(1+g, stepIdx);
+      }
+    });
+    const start=new Date(startDate), flows=[];
+    for(let k=0;k<months;k++){ const stepIdx=Math.floor(k/freq); flows.push({ amount:-(A0*Math.pow(1+g, stepIdx)), date:addMonths(start,k) }); }
+    flows.push({ amount:maturityValue, date:addMonths(start, months) });
+    const irr = xirr(flows);
+    return { schedule:rows, totalContrib:totalContribution, maturity:maturityValue, irr };
+  },[monthly,stepUpPct,stepUpMonths,rate,years,compPerYear,due,startDate]);
+  return (
+    <Card>
+      <SectionTitle subtitle="SIP that increases by a fixed percentage at a chosen frequency.">Step-up SIP Calculator</SectionTitle>
+      <div className="grid grid-cols-1 md:grid-cols-7 gap-4">
+        <div><Label>Base Monthly ({currency})</Label><Input type="number" min="0" value={monthly} onChange={e=>setMonthly(e.target.value)} /></div>
+        <div><Label>Step-up (% increase)</Label><Input type="number" min="0" step="0.01" value={stepUpPct} onChange={e=>setStepUpPct(e.target.value)} /></div>
+        <div><Label>Step-up Frequency (months)</Label><Input type="number" min="1" step="1" value={stepUpMonths} onChange={e=>setStepUpMonths(e.target.value)} /></div>
+        <div><Label>Expected Return (p.a. %)</Label><Input type="number" min="0" step="0.01" value={rate} onChange={e=>setRate(e.target.value)} /></div>
+        <div><Label>Time Horizon (years)</Label><Input type="number" min="0.1" step="0.1" value={years} onChange={e=>setYears(e.target.value)} /></div>
+        <div><Label>Compounding</Label><Select value={compPerYear} onChange={e=>setCompPerYear(Number(e.target.value))}>{[{label:"Monthly",value:12},{label:"Quarterly",value:4},{label:"Half-yearly",value:2},{label:"Yearly",value:1},{label:"Daily (approx)",value:365}].map(o=><option key={o.value} value={o.value}>{o.label}</option>)}</Select></div>
+        <div><Label>Payment Timing</Label><Select value={due?"due":"ordinary"} onChange={e=>setDue(e.target.value==="due")}><option value="ordinary">End of month</option><option value="due">Beginning of month</option></Select></div>
+        <div><Label>Start Date</Label><Input type="date" value={startDate} onChange={e=>setStartDate(e.target.value)} /></div>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mt-6">
+        <Card className="bg-indigo-50"><div className="text-sm text-gray-500">Total Invested</div><div className="text-2xl font-bold">{currencyFormat(totalContrib, currency)}</div></Card>
+        <Card className="bg-green-50"><div className="text-sm text-gray-500">Maturity Value</div><div className="text-2xl font-bold">{currencyFormat(maturity, currency)}</div></Card>
+        <Card className="bg-emerald-50"><div className="text-sm text-gray-500">Total Gain</div><div className="text-2xl font-bold">{currencyFormat(maturity-totalContrib, currency)}</div></Card>
+        <Card className="bg-yellow-50"><div className="text-sm text-gray-500">XIRR (annualized)</div><div className="text-2xl font-bold">{irr!=null?percentFormat(irr):"—"}</div></Card>
+      </div>
+      <div className="h-64 mt-6">
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={schedule} margin={{ top:10, right:20, left:0, bottom:0 }}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis dataKey="month" />
+            <YAxis tickFormatter={(v)=>v>=1000?`${(v/1000).toFixed(0)}k`:`${v}`} />
+            <Tooltip formatter={(v)=>currencyFormat(v, currency)} labelFormatter={(l)=>`Month ${l}`} />
+            <Legend />
+            <Line type="monotone" dataKey="value" name="Portfolio Value" dot={false} />
+            <Line type="monotone" dataKey="contribution" name="Contribution" dot={false} />
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="mt-4"><Button variant="ghost" onClick={()=>downloadCSV("stepup_sip_schedule.csv", schedule)}>Export schedule (CSV)</Button></div>
+    </Card>
+  );
+}
+
+export default function Calculators(){
+  const [active, setActive] = useState("sip");
+  const [currency, setCurrency] = useState("INR");
+  const compOptions = [
+    { label: "Monthly", value: 12 },
+    { label: "Quarterly", value: 4 },
+    { label: "Half-yearly", value: 2 },
+    { label: "Yearly", value: 1 },
+    { label: "Daily (approx)", value: 365 },
+  ];
+  return (
+    <div className="max-w-6xl mx-auto px-4 py-6">
+      <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3 }}>
+        <div className="mb-4 grid grid-cols-2 md:grid-cols-4 gap-2">
+          <Button variant={active==="sip"?"primary":"ghost"} onClick={()=>setActive("sip")}>SIP</Button>
+          <Button variant={active==="stepup"?"primary":"ghost"} onClick={()=>setActive("stepup")}>Step-up SIP</Button>
+          <Button variant={active==="lump"?"primary":"ghost"} onClick={()=>setActive("lump")}>Lump Sum</Button>
+          <Button variant={active==="fv"?"primary":"ghost"} onClick={()=>setActive("fv")}>Future Value</Button>
+        </div>
+        <div className="flex items-center gap-3 mb-4">
+          <Label>Currency</Label>
+          <Select value={currency} onChange={(e)=>setCurrency(e.target.value)}>
+            <option value="INR">₹ INR</option>
+            <option value="USD">$ USD</option>
+            <option value="EUR">€ EUR</option>
+            <option value="GBP">£ GBP</option>
+            <option value="AUD">A$ AUD</option>
+          </Select>
+        </div>
+        {active==="sip" && <SIPCalculator currency={currency} compOptions={compOptions} />}
+        {active==="stepup" && <StepUpSIPCalculator currency={currency} compOptions={compOptions} />}
+        {active==="lump" && <LumpSumCalculator currency={currency} compOptions={compOptions} />}
+        {active==="fv" && (
+          <Card className="mt-6">
+            <SectionTitle subtitle="Time value of money: grow a present amount into the future.">Future Value Calculator</SectionTitle>
+            <FutureValueInner currency={currency} />
+          </Card>
+        )}
+        <div className="mt-6 text-xs text-gray-500 leading-relaxed">
+          <p>⚠️ These calculators are for educational purposes and use simplified assumptions. Real-world returns vary.</p>
+          <p className="mt-1">Use <em>Beginning of month</em> timing for SIPs that debit at the start of the month.</p>
+        </div>
+      </motion.div>
+    </div>
+  );
+}
+
+function FutureValueInner({ currency }){
+  const [present, setPresent] = useState(250000);
+  const [rate, setRate] = useState(8);
+  const [years, setYears] = useState(5);
+  const [compPerYear, setCompPerYear] = useState(12);
+  const fv = useMemo(()=>{
+    const pv=toNumber(present), r=toNumber(rate)/100, y=toNumber(years), n=toNumber(compPerYear);
+    return fvLumpSum(pv, r, y, n);
+  },[present,rate,years,compPerYear]);
+  const compOptions=[{label:"Monthly",value:12},{label:"Quarterly",value:4},{label:"Half-yearly",value:2},{label:"Yearly",value:1},{label:"Daily (approx)",value:365}];
+  return (
+    <div>
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div><Label>Present Value ({currency})</Label><Input type="number" min="0" value={present} onChange={e=>setPresent(e.target.value)} /></div>
+        <div><Label>Expected Return (p.a. %)</Label><Input type="number" min="0" step="0.01" value={rate} onChange={e=>setRate(e.target.value)} /></div>
+        <div><Label>Time Horizon (years)</Label><Input type="number" min="0.1" step="0.1" value={years} onChange={e=>setYears(e.target.value)} /></div>
+        <div><Label>Compounding</Label><Select value={compPerYear} onChange={e=>setCompPerYear(Number(e.target.value))}>{compOptions.map(o=><option key={o.value} value={o.value}>{o.label}</option>)}</Select></div>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
+        <Card className="bg-indigo-50"><div className="text-sm text-gray-500">Future Value</div><div className="text-2xl font-bold">{currencyFormat(fv, currency)}</div></Card>
+        <Card className="bg-green-50"><div className="text-sm text-gray-500">Total Gain</div><div className="text-2xl font-bold">{currencyFormat(fv - toNumber(present), currency)}</div></Card>
+      </div>
+    </div>
+  );
+}
+'''
+open(os.path.join(root, "components", "Calculators.js"), "w").write(calculators)
+
+# favicon placeholder
+open(os.path.join(root, "public", "favicon.ico"), "wb").write(b"\x00\x00\x01\x00\x01\x00\x10\x10\x10\x00\x00\x00\x00\x00\x28\x01\x00\x00" + b"\x00"*100)
+
+# README with quick steps
+open(os.path.join(root, "README.md"), "w").write(textwrap.dedent("""\
+# InvestCalc – SIP & Investment Calculators (Next.js)
+
+## Run locally
+```bash
+npm install
+npm run dev
